@@ -27,42 +27,42 @@ CHECK_INTERVAL_SECONDS = int(os.environ.get('CHECK_INTERVAL_SECONDS', '1500')) #
 schedules_table = dynamodb.Table(SCHEDULES_TABLE_NAME)
 actuators_table = dynamodb.Table(ACTUATORS_TABLE_NAME)
 
-## IF STORING PREDICTED WATERING SCHEDULES, USE GSI TO RETRIEVE LATEST SCHEDULE
-# def get_latest_schedule(location: str) -> Optional[Dict[str, Any]]:
-#     #Fetches the most recent schedule item from DynamoDB for a given location.
-#     if not location:
-#         logger.error("Cannot fetch schedule without a location.")
-#         return None
-#     try:
-#         logger.info(f"Querying DynamoDB for location: {location}")
-#         response = schedules_table.query(
-#             IndexName='location-timestamp-index', # Use the GSI
-#             KeyConditionExpression='#loc = :loc_val',
-#             ExpressionAttributeNames={'#loc': 'location'},  # For handling reserved words
-#             ExpressionAttributeValues={':loc_val': location},
-#             ScanIndexForward=False,  # Sort by timestamp descending
-#             Limit=1
-#         )
+# IF STORING PREDICTED WATERING SCHEDULES, USE GSI TO RETRIEVE LATEST SCHEDULE
+def get_latest_schedule(location: str) -> Optional[Dict[str, Any]]:
+    #Fetches the most recent schedule item from DynamoDB for a given location.
+    if not location:
+        logger.error("Cannot fetch schedule without a location.")
+        return None
+    try:
+        logger.info(f"Querying DynamoDB for location: {location}")
+        response = schedules_table.query(
+            IndexName='location-timestamp-index', # Use the GSI
+            KeyConditionExpression='#loc = :loc_val',
+            ExpressionAttributeNames={'#loc': 'location'},  # For handling reserved words
+            ExpressionAttributeValues={':loc_val': location},
+            ScanIndexForward=False,  # Sort by timestamp descending
+            Limit=1
+        )
 
-#         if response.get('Items'):
-#             schedule = response['Items'][0]
-#             logger.info(f"Fetched latest schedule: {schedule.get('schedule_id')}")
-#             return schedule
-#         else:
-#             logger.info(f"No schedules found for location: {location}")
-#             return None
-#     except ClientError as e:
-#         logger.error(f"Error fetching schedule from DynamoDB: {e}", exc_info=True)
-#         return None
+        if response.get('Items'):
+            schedule = response['Items'][0]
+            logger.info(f"Fetched latest schedule: {schedule.get('schedule_id')}")
+            return schedule
+        else:
+            logger.info(f"No schedules found for location: {location}")
+            return None
+    except ClientError as e:
+        logger.error(f"Error fetching schedule from DynamoDB: {e}", exc_info=True)
+        return None
 
 ## WHEN STORING ONLY ONE ITEM PER LOCATION - Table is a state store, not a historical log
-def get_latest_schedule(location: str) -> Optional[Dict[str, Any]]:
-    try:
-        response = schedules-table.get_item(Key={'location': location})
-        return response.get('Item')
-    except ClientError as e:
-        logger.error(f"Error fetching schedule for location {location}: {e.response['Error']['Message']}")
-        return None
+# def get_latest_schedule(location: str) -> Optional[Dict[str, Any]]:
+#     try:
+#         response = schedules-table.get_item(Key={'location': location})
+#         return response.get('Item')
+#     except ClientError as e:
+#         logger.error(f"Error fetching schedule for location {location}: {e.response['Error']['Message']}")
+#         return None
 
 def get_current_actuator_state() -> Dict[str, Any]:
     try:
