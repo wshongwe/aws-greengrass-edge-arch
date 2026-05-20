@@ -1,4 +1,4 @@
-# actuator_control.py
+## Edge Actuator Control - the "Brawn"
 
 import boto3
 import json
