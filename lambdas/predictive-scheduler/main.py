@@ -10,23 +10,20 @@ from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from botocore.exceptions import ClientError
-import math # Added for potential ET calculations
+import math # Added for ET calculations
 
-# Configure logging for AWS Lambda
+# Logging to CloudWatch and de-duplication
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-# Remove any existing handlers to avoid duplicate logs
 for handler in logger.handlers:
     logger.removeHandler(handler)
 
-# Add a StreamHandler to send logs to CloudWatch
 handler = logging.StreamHandler()
 handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
 logger.addHandler(handler)
 
-# Initialize AWS clients outside the handler for reuse
-s3 = boto3.client('s3')
+s3 = boto3.client('s3')    # Initialize AWS clients outside the handler for reuse
 dynamodb = boto3.resource('dynamodb')
 
 # Environment Configuration
@@ -37,10 +34,7 @@ def validate_environment() -> None:
         "LOCATION",
         "COUNTRY_CODE",
         "PROCESSED_DATA_BUCKET",
-        "WEATHER_DATA",
-        "SCHEDULES_DATA_TABLE",
-        "SENSOR_READINGS_TABLE",
-        "DEFAULT_EDGE_DEVICE"
+        'W_CACHE_DURATION'
     ]
     missing_vars = [var for var in required_vars if os.environ.get(var) is None]
     if missing_vars:
@@ -51,8 +45,7 @@ WEATHER_API_KEY = os.environ.get('WEATHER_API_KEY')
 WEATHER_API_URL = "https://pro.openweathermap.org/data/2.5/forecast/hourly"
 GEOCODING_API_URL = "http://api.openweathermap.org/geo/1.0/direct"
 GEOCODING_ZIP_API_URL = "http://api.openweathermap.org/geo/1.0/zip"
-# Explicitly request 96 hourly forecasts (4 days)
-HOURLY_FORECAST_COUNT = 96
+HOURLY_FORECAST_COUNT = os.environ.get('HOURLY_FORECAST', '96')
 LOCATION = os.environ.get('LOCATION')
 COUNTRY_CODE = os.environ.get('COUNTRY_CODE', 'us')
 
@@ -72,17 +65,16 @@ MIN_WATERING_DURATION = int(os.environ.get('MIN_WATERING_DURATION', '30')) # Min
 MAX_WATERING_DURATION = int(os.environ.get('MAX_WATERING_DURATION', '900')) # Maximum seconds (e.g., 15 mins) to prevent extreme values
 
 # Recalibrate based on new target range and base duration
-# Assumes BASE_WATERING_DURATION brings voltage from MOISTURE_HIGH down to TARGET_VOLTAGE
 if BASE_WATERING_DURATION > 0:
     VOLTAGE_DECREASE_PER_SECOND = (MOISTURE_HIGH - TARGET_VOLTAGE) / BASE_WATERING_DURATION
 else:
     VOLTAGE_DECREASE_PER_SECOND = 0.001 # Default small decrease if base duration is 0
 
-# ET Calculation Parameters (Example - adjust based on chosen model)
+# EvapoTranspiration (ET) Calculation Parameters (adjust based on your prediction model)
 ET_CROP_FACTOR = float(os.environ.get('ET_CROP_FACTOR', '0.7')) # Kc value (adjust for plant type)
 ET_REFERENCE_LATITUDE = float(os.environ.get('ET_REFERENCE_LATITUDE', '34.0')) # Latitude for ET calculation (if needed)
 
-# Constants for Indoor ET Estimation (REQUIRE CALIBRATION)
+# Constants for Indoor ET Estimation - [Calibrate as Necessary]
 # Base voltage increase per hour at the reference temperature due to drying
 INDOOR_ET_BASE_VOLTAGE_DROP_PER_HOUR = float(os.environ.get('INDOOR_ET_BASE_V_DROP', '0.003')) # CALIBRATE
 # Reference temperature in Fahrenheit for the base drop
@@ -92,25 +84,26 @@ INDOOR_ET_TEMP_SENSITIVITY = float(os.environ.get('INDOOR_ET_TEMP_SENSITIVITY', 
 
 # Weather Cache Configuration
 WEATHER_CACHE = {}
-WEATHER_CACHE_TTL = 43200  # 12 hours in seconds, matching the sensor data upload cycle
-weather_table_name = os.environ.get('WEATHER_DATA', 'weather_data')
-WEATHER_CACHE_TABLE = dynamodb.Table(weather_table_name)
+WEATHER_CACHE_TTL = os.environ.get('W_CACHE_DURATION', '43200')  # 12 hours in seconds, matching the sensor data upload cycle
+WEATHER_CACHE_TABLE_NAME = os.environ.get('WEATHER_CACHE_TABLE', 'WeatherDataCache')
+weather_cache_table = dynamodb.Table(WEATHER_CACHE_TABLE_NAME)
 
 # AWS Resource Configuration
 PROCESSED_DATA_BUCKET = os.environ.get('PROCESSED_DATA_BUCKET', 'processed-sensor-data')
-SCHEDULES_TABLE = os.environ.get('SCHEDULES_DATA_TABLE')
+SCHEDULES_TABLE_NAME = os.environ.get('SCHEDULES_TABLE', 'Schedules')
+schedules_table = dynamodb.Table('SCHEDULES_TABLE_NAME')
 
 def store_sensor_readings(readings: List[Dict]) -> None:
     """Store multiple sensor readings in DynamoDB using batch writes."""
     default_sensor_id = os.environ.get('DEFAULT_EDGE_DEVICE', 'UNKNOWN DEVICE')    # If not found, call it an unknown device.
     try:
-        table_name_str = os.environ.get('SENSOR_READINGS_TABLE', "Sensor_Readings")
-        table = dynamodb.Table(table_name_str)
-        with table.batch_writer() as batch:
+        READINGS_TABLE_NAME = os.environ.get('SENSOR_READINGS_TABLE', 'Sensor_Readings')
+        readings_table = dynamodb.Table(READINGS_TABLE_NAME)
+        with readings_table.batch_writer() as batch:
             for reading in readings:
                 # Ensure required fields are present
                 if 'sensor_id' not in reading:
-                    reading['sensor_id'] = default_sensor_id  # Default sensor ID
+                    reading['sensor_id'] = os.environ.get('DEFAULT_EDGE_DEVICE', 'SENSOR_001')
                     
                 if 'timestamp' not in reading:
                     reading['timestamp'] = datetime.now().isoformat()
