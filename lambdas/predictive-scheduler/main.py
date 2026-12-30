@@ -1,6 +1,4 @@
 import boto3
-import csv
-import io
 import logging
 import os
 import requests
@@ -10,7 +8,6 @@ from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from botocore.exceptions import ClientError
-import math # Added for ET calculations
 
 # Logging to CloudWatch and de-duplication
 logger = logging.getLogger()
@@ -43,11 +40,12 @@ def validate_environment() -> None:
 # Weather API Configuration
 WEATHER_API_KEY = os.environ.get('WEATHER_API_KEY')
 WEATHER_API_URL = "https://pro.openweathermap.org/data/2.5/forecast/hourly"
-GEOCODING_API_URL = "http://api.openweathermap.org/geo/1.0/direct"
-GEOCODING_ZIP_API_URL = "http://api.openweathermap.org/geo/1.0/zip"
+GEOCODING_API_URL = "https://api.openweathermap.org/geo/1.0/direct"
+GEOCODING_ZIP_API_URL = "https://api.openweathermap.org/geo/1.0/zip"
 HOURLY_FORECAST_COUNT = os.environ.get('HOURLY_FORECAST', '96')
 LOCATION = os.environ.get('LOCATION')
 COUNTRY_CODE = os.environ.get('COUNTRY_CODE', 'us')
+REQUEST_TIMEOUT_SECONDS = 10
 
 # Watering Thresholds & Parameters
 # DRY_THRESHOLD = float(os.environ.get('DRY_THRESHOLD', '1.6')) # Voltage corresponding to dry soil - Now MOISTURE_HIGH
@@ -83,19 +81,31 @@ INDOOR_ET_BASE_TEMP_F = float(os.environ.get('INDOOR_ET_BASE_TEMP_F', '73.0')) #
 INDOOR_ET_TEMP_SENSITIVITY = float(os.environ.get('INDOOR_ET_TEMP_SENSITIVITY', '0.00015')) # CALIBRATE
 
 # Weather Cache Configuration
-WEATHER_CACHE = {}
-WEATHER_CACHE_TTL = os.environ.get('W_CACHE_DURATION', '43200')  # 12 hours in seconds, matching the sensor data upload cycle
+WEATHER_CACHE_TTL = int(os.environ.get('W_CACHE_DURATION', '43200'))  # 12 hours in seconds, matching the sensor data upload cycle
 WEATHER_CACHE_TABLE_NAME = os.environ.get('WEATHER_CACHE_TABLE', 'WeatherDataCache')
 weather_cache_table = dynamodb.Table(WEATHER_CACHE_TABLE_NAME)
 
 # AWS Resource Configuration
 PROCESSED_DATA_BUCKET = os.environ.get('PROCESSED_DATA_BUCKET', 'processed-sensor-data')
 SCHEDULES_TABLE_NAME = os.environ.get('SCHEDULES_TABLE', 'Schedules')
-schedules_table = dynamodb.Table('SCHEDULES_TABLE_NAME')
+schedules_table = dynamodb.Table(SCHEDULES_TABLE_NAME)
+
+class WeatherUnavailable(Exception):
+    """The forecast could not be fetched, so no schedule can be made."""
+
+def _get_json(url: str, params: Dict) -> Dict:
+    """Call the weather service. Its errors include the URL, and the URL holds
+    the API key, so raise a new error that leaves the URL out of the logs."""
+    try:
+        response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        status = getattr(getattr(e, 'response', None), 'status_code', None)
+        raise WeatherUnavailable(f"Weather service request failed ({type(e).__name__}, status {status})") from None
 
 def store_sensor_readings(readings: List[Dict]) -> None:
     """Store multiple sensor readings in DynamoDB using batch writes."""
-    default_sensor_id = os.environ.get('DEFAULT_EDGE_DEVICE', 'UNKNOWN DEVICE')    # If not found, call it an unknown device.
     try:
         READINGS_TABLE_NAME = os.environ.get('SENSOR_READINGS_TABLE', 'Sensor_Readings')
         readings_table = dynamodb.Table(READINGS_TABLE_NAME)
@@ -140,9 +150,7 @@ def _get_canonical_location(location_query: str, api_key: str, country_code: str
             api_url = GEOCODING_API_URL
             logger.info(f"Attempting geocode via Query: {location_query}")
 
-        geo_response = requests.get(api_url, params=geo_params)
-        geo_response.raise_for_status() # Raise HTTP errors
-        geo_data = geo_response.json()
+        geo_data = _get_json(api_url, geo_params)
 
         if geo_data:
             if isinstance(geo_data, list): # Response from city query
@@ -171,19 +179,16 @@ def _get_canonical_location(location_query: str, api_key: str, country_code: str
             logger.warning(f"Geocoding failed for query: {location_query}")
             return None, None, None
 
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Geocoding API request failed for '{location_query}': {e}", exc_info=True)
-        return None, None, None # Return None on API error
-    except Exception as e:
-        logger.error(f"Unexpected error during geocoding for '{location_query}': {e}", exc_info=True)
-        return None, None, None # Return None on other errors
+    except WeatherUnavailable as e:
+        logger.error(f"Geocoding failed for '{location_query}': {e}")
+        raise
 
     return canonical_location, lat, lon
 
 def get_cached_weather_data(location: str) -> Optional[Dict]:
     """Get weather data from DynamoDB cache using the canonical location name."""
     try:
-        response = WEATHER_CACHE_TABLE.query(
+        response = weather_cache_table.query(
             KeyConditionExpression="#loc = :loc",
             ExpressionAttributeNames={"#loc": "location"},  # placeholder #loc defined.
             ExpressionAttributeValues={
@@ -208,7 +213,7 @@ def get_cached_weather_data(location: str) -> Optional[Dict]:
 def cache_weather_data(location: str, weather_data: Dict) -> None:
     """Cache weather data with current timestamp using the canonical location name."""
     try:
-        WEATHER_CACHE_TABLE.put_item(
+        weather_cache_table.put_item(
             Item={
                 'location': location, # Use the canonical location name
                 'timestamp': int(time.time()),
@@ -220,55 +225,38 @@ def cache_weather_data(location: str, weather_data: Dict) -> None:
         logger.error(f"Error caching weather data for {location}: {str(e)}", exc_info=True)
         raise
 
-def get_weather_data(location_query: str) -> Optional[Dict]:
+def get_weather_data(location_query: str) -> Dict:
     """Get 4-day hourly weather forecast data using canonical location and coordinates."""
     canonical_location, lat, lon = _get_canonical_location(location_query, WEATHER_API_KEY, COUNTRY_CODE)
 
     if not canonical_location or lat is None or lon is None:
-        logger.error(f"Could not determine location/coordinates for query: {location_query}")
-        return None
+        raise WeatherUnavailable(f"No coordinates found for {location_query}")
 
-    try:
-        # Try to get cached data using the canonical name first
-        cached_data = get_cached_weather_data(canonical_location)
-        if cached_data:
-            logger.info(f"Using cached weather data for {canonical_location}")
-            return cached_data
+    # Try to get cached data using the canonical name first
+    cached_data = get_cached_weather_data(canonical_location)
+    if cached_data:
+        logger.info(f"Using cached weather data for {canonical_location}")
+        return cached_data
 
-        # If no cached data, fetch from API using obtained coordinates
-        logger.info(f"Fetching 4-day hourly weather data for {canonical_location} (Lat: {lat}, Lon: {lon})")
+    # If no cached data, fetch from API using obtained coordinates
+    logger.info(f"Fetching 4-day hourly weather data for {canonical_location} (Lat: {lat}, Lon: {lon})")
+    weather_data = _get_json(WEATHER_API_URL, {
+        'lat': lat,
+        'lon': lon,
+        'appid': WEATHER_API_KEY,
+        'units': 'imperial',
+        'cnt': HOURLY_FORECAST_COUNT
+    })
+    if not weather_data or 'list' not in weather_data:
+        raise WeatherUnavailable(f"The forecast for {canonical_location} has no hourly data")
 
-        weather_params = {
-            'lat': lat,
-            'lon': lon,
-            'appid': WEATHER_API_KEY,
-            'units': 'imperial',
-            'cnt': HOURLY_FORECAST_COUNT
-        }
-
-        weather_response = requests.get(WEATHER_API_URL, params=weather_params)
-        weather_response.raise_for_status()
-        weather_data = weather_response.json()
-
-        if weather_data and 'list' in weather_data:
-            logger.info(f"Successfully fetched {len(weather_data['list'])} hourly forecast points for {canonical_location}.")
-            # Add the canonical name and coordinates to the data before caching
-            weather_data['canonical_location'] = canonical_location
-            weather_data['query_lat'] = lat
-            weather_data['query_lon'] = lon
-            # Cache the freshly fetched data using the canonical name
-            cache_weather_data(canonical_location, weather_data)
-            return weather_data
-        else:
-            logger.error(f"Weather API response missing 'list' data for {canonical_location}. Response: {weather_data}")
-            return None
-
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Error fetching weather data for {canonical_location}: {str(e)}", exc_info=True)
-        return None
-    except Exception as e:
-        logger.error(f"Unexpected error in get_weather_data for {canonical_location}: {str(e)}", exc_info=True)
-        return None
+    logger.info(f"Successfully fetched {len(weather_data['list'])} hourly forecast points for {canonical_location}.")
+    # Add the canonical name and coordinates to the data before caching
+    weather_data['canonical_location'] = canonical_location
+    weather_data['query_lat'] = lat
+    weather_data['query_lon'] = lon
+    cache_weather_data(canonical_location, weather_data)
+    return weather_data
 
 def process_s3_event(event: Dict) -> Tuple[str, str]:
     """Process S3 event and return bucket and object key."""
@@ -464,8 +452,12 @@ def predict_future_watering(current_voltage: float, forecast_data: Dict) -> List
     logger.info(f"Starting prediction with initial voltage: {predicted_voltage:.3f}")
     logger.info(f"Watering thresholds: Low={MOISTURE_LOW:.2f}V, High={MOISTURE_HIGH:.2f}V, Target={TARGET_VOLTAGE:.2f}V")
 
+    now_unix = int(time.time())
     for i, hour_forecast in enumerate(hourly_forecasts):
         forecast_time_unix = hour_forecast['dt']
+        # A reused forecast can start hours ago. Watering can't be planned in the past.
+        if forecast_time_unix <= now_unix:
+            continue
         forecast_dt_utc = datetime.fromtimestamp(forecast_time_unix, tz=timezone.utc)
         forecast_dt_local = forecast_dt_utc.astimezone(local_tz)
 
@@ -483,9 +475,7 @@ def predict_future_watering(current_voltage: float, forecast_data: Dict) -> List
             latitude=ET_REFERENCE_LATITUDE,
             is_outdoors=False # Explicitly use indoor logic for now
         )
-        previous_voltage = predicted_voltage
         predicted_voltage += et_voltage_increase
-        # logger.debug(f"Hour {i+1} ({forecast_dt_local.isoformat()}): ET Increase: {et_voltage_increase:.5f}V. Voltage: {previous_voltage:.3f} -> {predicted_voltage:.3f}")
 
         # 2. Account for precipitation (reduces voltage / increases moisture)
         rain_mm = hour_forecast.get('rain', {}).get('1h', 0) # Rain in last hour
@@ -549,13 +539,8 @@ def predict_future_watering(current_voltage: float, forecast_data: Dict) -> List
 
 def store_predicted_schedule(canonical_location: str, predicted_schedule: List[Dict]) -> None:
     """Store the predicted watering schedule in DynamoDB using the canonical location."""
-    if not predicted_schedule:
-        logger.info("No watering events predicted, skipping storage.")
-        return
-
-    schedule_table_name = os.environ.get('SCHEDULES_DATA_TABLE', 'Schedules')
-    schedules_table = dynamodb.Table(schedule_table_name)
-                                         
+    # An empty plan is stored too. Otherwise the last plan stays in force, and the Pi
+    # would still water after rain has made it unnecessary.
     try:
         now = datetime.now()
         # Use canonical location in the schedule ID
@@ -578,10 +563,7 @@ def store_predicted_schedule(canonical_location: str, predicted_schedule: List[D
              logger.error(f"DynamoDB Validation Error storing schedule: {e}. Item: {json.dumps(item_to_store, indent=2)}", exc_info=True)
         else:
             logger.error(f"Error storing predicted schedule to DynamoDB: {str(e)}", exc_info=True)
-        # Decide if this error should halt the lambda - potentially raise
-    except Exception as e:
-        logger.error(f"Unexpected error storing predicted schedule: {str(e)}", exc_info=True)
-        # Decide if this error should halt the lambda - potentially raise
+        raise
 
 # <<< END NEW PREDICTION FUNCTIONS >>>
 
@@ -589,7 +571,7 @@ class DecimalEncoder(json.JSONEncoder):
     """Custom JSON encoder for Decimal objects."""
     def default(self, obj):
         if isinstance(obj, Decimal):
-            return str(obj)
+            return float(obj)
         return super(DecimalEncoder, self).default(obj)
 
 def store_processed_data(sensor_readings: List[Dict], weather_data: Optional[Dict], trends: Dict, predicted_schedule: List[Dict], canonical_location: Optional[str]) -> None:
@@ -610,6 +592,7 @@ def store_processed_data(sensor_readings: List[Dict], weather_data: Optional[Dic
             "latest_voltage": float(latest_reading.get('voltage')) if latest_reading else None,
             "latest_temp_f": float(latest_reading.get('temp_f')) if latest_reading else None,
             "sensor_readings_count": len(sensor_readings),
+            "sensor_readings": sensor_readings,
             "trends": trends,
             "predicted_schedule": predicted_schedule
         }
@@ -624,11 +607,10 @@ def store_processed_data(sensor_readings: List[Dict], weather_data: Optional[Dic
         logger.info(f"Stored processed data and prediction in S3: {file_key}")
     except Exception as e:
         logger.error(f"Error storing processed data: {str(e)}", exc_info=True)
-        # Decide whether to raise based on severity
+        raise
 
 def lambda_handler(event: Dict, context: Dict) -> Dict:
     """Main Lambda function handler."""
-    global LOCATION # Allow modification if needed, though typically set by env
     try:
         logger.info("Lambda function started")
 
@@ -642,11 +624,7 @@ def lambda_handler(event: Dict, context: Dict) -> Dict:
         # --- Get Canonical Location Early --- (New)
         canonical_location, _, _ = _get_canonical_location(location_query, WEATHER_API_KEY, COUNTRY_CODE)
         if not canonical_location:
-            logger.error(f"Failed to resolve location for query '{location_query}'. Aborting.")
-            return {
-                'statusCode': 400,
-                'body': json.dumps({'message': f"Failed to resolve location: {location_query}"})
-            }
+            raise ValueError(f"Failed to resolve location: {location_query}")
         logger.info(f"Using canonical location: {canonical_location}")
         # Update global LOCATION if you need other functions to see the canonical name?
         # Or pass canonical_location explicitly where needed.
@@ -689,18 +667,12 @@ def lambda_handler(event: Dict, context: Dict) -> Dict:
              }
 
         # Get 4-day weather forecast using the original query (get_weather_data handles internal geocoding/caching)
-        weather_forecast = get_weather_data(location_query)
-
-        if not weather_forecast:
-            # Handle case where weather data is unavailable
-            logger.error(f"Failed to retrieve weather forecast for {canonical_location}, cannot generate prediction.")
-            trends = analyze_sensor_trends(sensor_readings)
-            # Pass canonical_location to store_processed_data
-            store_processed_data(sensor_readings, None, trends, [], canonical_location)
-            return {
-                'statusCode': 503, # Service Unavailable (weather API)
-                'body': json.dumps({'message': f'Weather service unavailable for {canonical_location}, processed sensor data only.'})
-            }
+        try:
+            weather_forecast = get_weather_data(location_query)
+        except WeatherUnavailable:
+            # Keep the sensor data, then let the failure show.
+            store_processed_data(sensor_readings, None, analyze_sensor_trends(sensor_readings), [], canonical_location)
+            raise
 
         # Analyze trends
         trends = analyze_sensor_trends(sensor_readings)
@@ -728,9 +700,8 @@ def lambda_handler(event: Dict, context: Dict) -> Dict:
                 'schedule_preview': predicted_schedule[:3] # Show first few events
             }, cls=DecimalEncoder)
         }
-    except ValueError as e:
-        logger.error(f"Value error: {str(e)}", exc_info=True)
-        return {'statusCode': 400, 'body': json.dumps({'error': str(e)})}
     except Exception as e:
+        # S3 starts this function and ignores what it returns. Raising is what makes
+        # Lambda count the failure and try again.
         logger.error(f"Error in Lambda handler: {str(e)}", exc_info=True)
-        return {'statusCode': 500, 'body': json.dumps({'error': str(e)})}
+        raise

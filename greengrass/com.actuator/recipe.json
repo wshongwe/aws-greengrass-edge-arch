@@ -1,0 +1,37 @@
+{
+  "RecipeFormatVersion": "2020-01-25",
+  "ComponentName": "com.actuator",
+  "ComponentVersion": "2.0.0",
+  "ComponentDescription": "Keeps up to 96 hours of watering plan on the Pi and runs it. An LED stands in for the sprinkler.",
+  "ComponentPublisher": "Me",
+  "ComponentConfiguration": {
+    "DefaultConfiguration": {
+      "accessControl": {
+        "aws.greengrass.ipc.mqttproxy": {
+          "com.actuator:mqttproxy:1": {
+            "policyDescription": "Receive the plan and manual commands",
+            "operations": ["aws.greengrass#SubscribeToIoTCore"],
+            "resources": ["sprinkler/schedule", "sprinkler/control"]
+          },
+          "com.actuator:mqttproxy:2": {
+            "policyDescription": "Report what the sprinkler did",
+            "operations": ["aws.greengrass#PublishToIoTCore"],
+            "resources": ["sprinkler/state"]
+          }
+        }
+      }
+    }
+  },
+  "Manifests": [
+    {
+      "Platform": {"os": "linux"},
+      "Lifecycle": {
+        "run": {
+          "RequiresPrivilege": true,
+          "Script": "PLAN_FILE={work:path}/plan.json python3 -u {artifacts:path}/actuator.py"
+        }
+      },
+      "Artifacts": [{"Uri": "s3://YOUR_BUCKET/artifacts/com.actuator/2.0.0/actuator.py"}]
+    }
+  ]
+}
