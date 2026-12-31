@@ -84,6 +84,8 @@ You can check the logic on a laptop first, with a leaner version: just the plann
 - An authorizer or IAM sign-in on the API's `POST`. Without one, the function refuses every command.
 - A trigger that starts the planner only for raw sensor files (`readings/`). If its own results also start it, it runs in a loop.
 
+**For a second location:** add another planner, dispatcher and sensor bucket, with that place's `LOCATION` and its own `ACTUATOR_ID`. In the run commands on its Pi, set the same `ACTUATOR_ID`, and set `S3_BUCKET` to its bucket. Both locations share the tables, the topics and the recorder. To switch it by hand, add another actuator API too.
+
 | Variable | Used by | Meaning |
 |---|---|---|
 | `WEATHER_API_KEY` | planner, recorder | OpenWeather key |

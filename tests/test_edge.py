@@ -3,10 +3,11 @@ import json
 import sys
 from unittest.mock import MagicMock
 
+import boto3
 import pytest
 
-from conftest import LOCATION, ROOT, FakeIot, import_file
-from test_planner import EVENT, planner  # noqa: F401 (planner is a fixture)
+from conftest import LOCATION, ROOT, FakeIot, Pi, import_file
+from test_planner import EVENT, FORECAST, START, Reply, planner  # noqa: F401 (planner is a fixture)
 
 HOUR = 3600
 SCHEDULE, CONTROL = "sprinkler/schedule", "sprinkler/control"
@@ -205,3 +206,34 @@ def test_from_sensor_file_to_watering_and_back(planner, load, aws, pi, monkeypat
     log = aws.Table("Watering_Log").scan()["Items"]
     assert [row["duration_seconds"] for row in log] == [e["duration_seconds"] for e in message["schedule_events"]]
     assert all(row["forecast"]["temp_f"] == 80 for row in log)
+
+
+def test_two_locations_each_follow_their_own_plan(load, aws, monkeypatch, tmp_path):
+    """One planner, dispatcher and Pi per location, sharing the tables and topics."""
+    iot, pis, planned = FakeIot(), {}, {}
+    s3 = boto3.client("s3")
+    for node, place, voltage in (("north", "Northville", 1.70), ("south", "Southville", 1.60)):
+        monkeypatch.setenv("LOCATION", place)
+        monkeypatch.setenv("ACTUATOR_ID", node)
+        s3.create_bucket(Bucket=node, CreateBucketConfiguration={"LocationConstraint": "us-west-2"})
+        s3.put_object(Bucket=node, Key="raw.csv", Body=f"timestamp,temp_c,temp_f,moisture_v,status\nnow,25,77,{voltage},x\n")
+        aws.Table("Sprinkler_Actuators").put_item(Item={"actuator_id": node, "location": place})
+        planner, dispatcher = load("predictive-scheduler"), load("dispatcher")
+        monkeypatch.setattr(planner.requests, "get", lambda url, params, name=place, **_: Reply(
+            [{"lat": 1.0, "lon": 2.0, "name": name}] if "/geo/" in url else FORECAST))
+        monkeypatch.setattr(planner.time, "time", lambda: START - 60)
+        monkeypatch.setattr(dispatcher, "iot", iot)
+        planner.lambda_handler({"Records": [{"s3": {"bucket": {"name": node}, "object": {"key": "raw.csv"}}}]}, None)
+        dispatcher.lambda_handler({}, None)
+        (tmp_path / node).mkdir()
+        pis[node] = Pi(tmp_path / node, START - 60)
+
+    for topic, message, _ in iot.sent:
+        planned[message["actuator_id"]] = [e["start_time_unix"] for e in message["schedule_events"]]
+        for pi in pis.values():  # Every Pi hears every message
+            pi.receive(topic, message)
+    assert planned["north"] != planned["south"]
+    for node, pi in pis.items():
+        pi.pass_time(97 * HOUR)
+        starts = [r["last_triggered_event_time_unix"] for r in pi.reports if r["state"]["status"] == "ON"]
+        assert starts == planned[node]
