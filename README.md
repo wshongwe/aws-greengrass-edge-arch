@@ -100,6 +100,6 @@ You can check the logic on a laptop first, with a leaner version: just the plann
 ## Planned updates
 
 - **Learn from past waterings.** A forecast can be wrong, so the Pi can still water just before it rains. Every watering is saved with the soil and weather around it, and once there's enough data, a model will learn when to wait.
-- **Control four locations** instead of one.
+- **Control four locations** instead of two.
 
 See [planned features](docs/planned-features.md) for the details.
