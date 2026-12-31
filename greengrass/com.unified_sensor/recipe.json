@@ -1,0 +1,25 @@
+{
+  "RecipeFormatVersion": "2020-01-25",
+  "ComponentName": "com.unified_sensor",
+  "ComponentVersion": "1.0.0",
+  "ComponentDescription": "Combined temp/moisture sensor with optimized data handling",
+  "ComponentPublisher": "Me",
+  "ComponentConfiguration": {
+    "DefaultConfiguration": {
+      "S3Bucket": "mypi-code",
+      "UploadIntervalMinutes": "30",
+      "DataFormat": "csv"
+    }
+  },
+  "Manifests": [
+    {
+      "Platform": {"os": "linux"},
+      "Lifecycle": {
+        "Install": "python3 -m pip install boto3 w1thermsensor spidev",
+        "Run": "python3 -u {artifacts:path}/unified_sensor.py"
+      },
+      "Artifacts": [{"URI": "s3://mypi-code/artifacts/com.unified_sensor/1.0.0/unified_sensor.py"}]
+    }
+  ]
+}
+

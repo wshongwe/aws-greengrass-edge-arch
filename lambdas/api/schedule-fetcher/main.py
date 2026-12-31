@@ -1,8 +1,11 @@
 import boto3
 import json
+import logging
 import os
-from datetime import datetime, timedelta
 from decimal import Decimal
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 # Initialize DynamoDB client
 dynamodb = boto3.resource('dynamodb')
@@ -22,31 +25,29 @@ def lambda_handler(event, context):
         query_params = event.get('queryStringParameters', {}) or {}
         limit = int(query_params.get('limit', 20))
         
-        # Query DynamoDB
-        response = table.scan(
-            Limit=limit
-        )
-        
-        # Sort schedules by timestamp (if applicable to the item schema)
-        items = sorted(response.get('Items', []), 
-                      key=lambda x: x.get('timestamp', ''), 
-                      reverse=True)
+        # A scan returns items in no useful order, so read them all before sorting.
+        # The planner's 5-day expiry keeps this table small.
+        response = table.scan()
+        items = response.get('Items', [])
+        while 'LastEvaluatedKey' in response:
+            response = table.scan(ExclusiveStartKey=response['LastEvaluatedKey'])
+            items.extend(response.get('Items', []))
+        items = sorted(items, key=lambda x: x.get('generation_timestamp', ''), reverse=True)[:limit]
         
         return {
             'statusCode': 200,
             'headers': {
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Credentials': True
+                'Access-Control-Allow-Origin': '*'
             },
             'body': json.dumps(items, cls=DecimalEncoder)
         }
         
-    except Exception as e:
+    except Exception:
+        logger.exception("Could not load schedules")
         return {
             'statusCode': 500,
             'headers': {
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Credentials': True
+                'Access-Control-Allow-Origin': '*'
             },
-            'body': json.dumps({'error': str(e)})
+            'body': json.dumps({'error': 'Could not load schedules'})
         }
